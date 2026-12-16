@@ -43,13 +43,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -344,6 +347,36 @@ func TestCephObjectStoreUserController(t *testing.T) {
 		err = r.client.Get(t.Context(), req.NamespacedName, objectUser)
 		assert.NoError(t, err)
 		assert.Equal(t, "Ready", objectUser.Status.Phase, objectUser)
+	})
+
+	t.Run("conflict on the Ready status write", func(t *testing.T) {
+		// with the phase cleared, the Ready write is the only status write that carries the Ready phase
+		objectUser.Status = nil
+		require.NoError(t, r.client.Update(ctx, objectUser))
+
+		conflicts := 0
+		r.client = interceptor.NewClient(cl, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c ctrlclient.Client, subResourceName string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
+				u, ok := obj.(*cephv1.CephObjectStoreUser)
+				if ok && subResourceName == "status" && conflicts == 0 && u.Status.Phase == k8sutil.ReadyStatus {
+					conflicts++
+					return kerrors.NewConflict(cephv1.Resource("cephobjectstoreusers"), u.Name, fmt.Errorf("the object has been modified"))
+				}
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		})
+		t.Cleanup(func() { r.client = cl })
+
+		// controller-runtime runs the request again after an error or a requeue result
+		res, err := r.Reconcile(ctx, req)
+		if err != nil || !res.IsZero() {
+			res, err = r.Reconcile(ctx, req)
+		}
+		assert.NoError(t, err)
+		assert.True(t, res.IsZero(), res)
+		assert.Equal(t, 1, conflicts)
+		require.NoError(t, r.client.Get(ctx, req.NamespacedName, objectUser))
+		assert.Equal(t, k8sutil.ReadyStatus, objectUser.Status.Phase)
 	})
 
 	t.Run("invalid secretTemplate fails before any RGW user change", func(t *testing.T) {
